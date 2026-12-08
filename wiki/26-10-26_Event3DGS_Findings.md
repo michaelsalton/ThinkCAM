@@ -19,10 +19,13 @@ E2VID intensity, they give **22.1 dB, +1.4 dB over the E2VID baseline**. That
 configuration (E2VID intensity, integrated events, warm start) is the one to carry to
 real captures.
 
-EventSplat has no public code. IncEventGS is running on lego (§7.5). Its pose-free
-tracking drifts to 43 cm ATE over the first 141 frames (COLMAP on E2VID: 1.64 cm),
-though it stays at 4–7 cm within any third of the orbit. Final global BA and render
-scores are pending.
+EventSplat has no public code. **IncEventGS ran on lego (§7.5) and does poorly on this
+scene.** Its pose-free trajectory ends at 72 cm ATE over the full orbit (COLMAP on
+E2VID: 1.64 cm). Its renders score 17.9 dB tone-fitted, below the E2VID baseline
+(20.7) and the best Event-3DGS run (22.1). It is a sliding-window method built for
+forward motion: after a 360° orbit its final map only covers the most recent half, and
+early views render as blur or nothing. The run took 2 h 54 min, against minutes for
+Event-3DGS.
 
 ---
 
@@ -278,10 +281,32 @@ then `--event`.
   IncEventGS is pose-free, so its renders come at its own estimated poses for every
   4th RGB frame (`img_eval/`); they get scored against those frames.
 
-### 7.5 IncEventGS run on lego (in progress)
+### 7.5 IncEventGS run on lego
 
-Started 2026-10-26 16:22 (initialisation took ~4 min; tracking began 16:26), output in `work/eventnerf/lego/out_inceventgs/lego/`, log at
-`out_inceventgs/run.log`. Status as of 18:15: tracking past frame 140 of 200, no errors.
+Ran 2026-10-26 16:22 → 19:16 (2 h 54 min). Initialisation took about 4 min and tracking
+began at 16:26. Finished cleanly: 199 frames tracked, final global BA, and 49 eval renders.
+Output is in `work/eventnerf/lego/out_inceventgs/lego/`, with the log at
+`out_inceventgs/run.log` and scores at `out_inceventgs/scores.json`.
+
+**Result:**
+
+| | IncEventGS | E2VID → COLMAP → 3DGS | Best Event-3DGS (§7.3) |
+|---|---|---|---|
+| Pose ATE (full orbit, Sim3) | **72.2 cm** (28% of bbox diag), max 128 cm | 1.64 cm (COLMAP) | 1.64 cm (same poses) |
+| Render, raw PSNR | 17.16 | 13.88 | 14.72 |
+| Render, tone-fitted PSNR | **17.88** | 20.69 | **22.09** |
+| Render, tone-fitted SSIM / LPIPS | 0.765 / 0.305 | 0.895 / 0.107 | 0.907 / 0.114 |
+| Wall time | 2 h 54 min | ~5 min (+ COLMAP) | ~5 min gray 30 k + ~3 min event 8 k |
+
+IncEventGS's raw PSNR is higher because it models the threshold-scaled log intensity
+directly and has no E2VID tone mapping to undo. Once tone is fitted out it is the
+lowest of the three. The render columns aren't strictly the same test:
+- IncEventGS renders every 4th RGB frame (15–995 ms; 49 views) at *its own* interpolated
+  poses, scored with `score_pairs.py`.
+- The other two render 189 RGB views at COLMAP-registered poses, scored with
+  `eval_splat.py`.
+
+Both use the same gray luma, gain + bias fit and metric code.
 
 **Patch.** `tools/eval_ate.py:89` called `numpy.linalg.linalg.svd`, which NumPy 2
 removed. Changed to `numpy.linalg.svd`. The first attempt crashed on it at the first
@@ -297,12 +322,29 @@ pose evaluation; nothing else needed changing. It's the only change to
 3. Incremental tracking plus local BA from frame 6 onward. BA runs every second frame
    on a 20-frame sliding window.
 
-**Speed.** About 30 s per frame early on, slowing to 55–75 s per frame by frame 120–140
-as the scene grows; BA densification now runs at about 410–445 k Gaussians. GPU use
-is about 70% and 3 GB. Expected total: about 3 h for 200 frames plus final global BA,
-against 3–5 min for a 30 k Event-3DGS run.
+4. Final global BA, 4.5 k iterations, then rendering of the eval frames at
+   interpolated poses. Its control knots ran only from 0.50 s to 1.00 s: the batch it
+   optimises (`BA_batch`, `main.py:2693–2701`) holds just the most recent segment.
 
-**Pose accuracy so far.** These are tracking poses before global BA. They come from
+**Speed.** About 30 s per frame early on, slowing to 45–75 s per frame from frame 100
+onward as the scene grows; BA densification peaked around 500 k Gaussians before
+pruning. GPU use was about 70% and 3 GB.
+
+**Pose accuracy, final** (`global_BA/pose_file_{est,gt}_BA_f199_whole.txt`, Sim3):
+
+| Poses | ATE rmse | ATE max |
+|---|---|---|
+| all 199 frames (full 360°) | **72.19 cm** (28.4% of 2.55 m bbox diag) | 127.6 cm |
+| frames 0–66, aligned alone | 15.54 cm | |
+| frames 66–132, aligned alone | 12.33 cm | |
+| frames 132–199, aligned alone | 15.60 cm | |
+| frames 1–141, after final BA | 43.39 cm (before: 43.27) | |
+
+The final global BA changed nothing on the first 141 frames, consistent with its
+0.5–1.0 s scope. Local error also grew from 4–7 cm per third during tracking to
+12–16 cm per third over the full loop, because the closing section drifts further.
+
+**Pose accuracy during tracking** (frame 141, before the final BA). These come from
 `tracking/pose_file_{est,gt}_tracking_f141_0200.txt`, Umeyama Sim3-aligned the same way
 as `eval_poses.py`:
 
@@ -315,26 +357,51 @@ as `eval_poses.py`:
 | *COLMAP on E2VID (baseline doc)* | *1.64 cm* | *6.23 cm* | *all 191 frames* |
 
 The pattern is drift: locally the trajectory has the right shape, but error builds up
-around the orbit. That's expected of incremental tracking without loop closure. Whether
-the final global BA pulls it back is the main open question. For comparison, VGGT on
-E2VID (baseline doc) had the *wrong shape* even locally (25–45 cm per third).
+around the orbit. That's expected of incremental tracking without loop closure, and the
+final global BA did not pull it back. For comparison, VGGT on E2VID (baseline doc) had
+the *wrong shape* even locally (25–45 cm per third).
 
-**Render quality so far.** Training-view renders are recognisable from the start. By
-frame 31 the truck is clean. By frame 143 there is visible doubling and ghosting on the
-arm and cab, consistent with the drift. Throughout, coloured surfaces show a fine
-checkerboard: the lego events are RGGB Bayer, and IncEventGS models them as gray, so
-neighbouring pixels see different contrast steps (the limitation flagged in §7.4).
+**Render quality.** During tracking, the live window rendered well: the truck was clean
+at frame 31, with doubling and ghosting on the arm and cab by frame 143. The *final*
+model is much worse on everything outside its last window. Tone-fitted PSNR by thirds of
+the 49 eval views:
 
-**Still to do when it finishes:** read the final global-BA ATE, then score
-`img_eval/est` against `img_eval/gt`. That's every 4th RGB frame between 15 ms and
-995 ms, rendered at IncEventGS's own estimated poses. Score in gray, raw and
-tone-fitted, so it lines up with §4 and §7.3. Caveat: those are training-trajectory
-views at estimated poses, while §4 used COLMAP-registered poses, so the comparison is
-close but not identical.
+| Eval views | Tone-fitted PSNR |
+|---|---|
+| first third | 18.38 |
+| middle third | 18.41 |
+| last third | 16.86 |
+
+At 155 ms the final render shows no truck at all, just grey haze; at 515 ms it is a
+smeared blob; at 975 ms it is recognisable but blocky. The best single view is the
+last (975 ms) and the worst is 155 ms. The last third is no higher on average because
+the drifted pose / map mismatch near the loop closure hurts there too.
+
+Two causes:
+1. The map follows the sliding window. `retain_old_gs: False` (default in
+   `simu_event.yaml`) means Gaussians added for early frames are not kept as such.
+2. The final global BA covers only 0.5–1.0 s.
+
+Together, the end state represents the recent half of a trajectory that revisits
+everything. Coloured surfaces also show a fine checkerboard throughout: the lego events
+are RGGB Bayer and IncEventGS models them as gray (§7.4).
+
+**Verdict.** On an object-centred 360° orbit, IncEventGS is not competitive with
+COLMAP-on-E2VID poses plus Event-3DGS. It does more work (it solves poses as well),
+which matters for ThinkCam only if COLMAP fails on a capture. Before writing it off for
+that role:
+- try `retain_old_gs: True`;
+- widen the final global BA to the whole trajectory;
+- use a forward-moving test sequence closer to its Replica / TUM-VIE design point;
+- give it gray events: lego's Bayer events disadvantage it.
+
+None of those have been tried here.
 
 ## 8. Next
 
-- Finish IncEventGS (§7.5): final ATE and render scores.
+- IncEventGS (§7.5) only if pose-free reconstruction is needed (COLMAP failing on a
+  capture). Retry with `retain_old_gs: True`, a whole-trajectory final BA, and a
+  forward-moving sequence.
 - Repeat §7.3 with a few seeds to put error bars on the +1.4 dB.
 - Apply the §7.3 configuration to a ThinkCam capture. That needs COLMAP-on-E2VID poses
   (Phase 1b) and leaky integration of the HDF5 events. There is no RGB ground truth
@@ -426,7 +493,9 @@ How to carry on from where these runs stopped. Paths are relative to
   collide (`OSError: Address already in use`); give the second one `--port 6019`
   or any other free port.
 
-### 10.3 Finishing the IncEventGS run (in progress at time of writing)
+### 10.3 Running / finishing IncEventGS
+
+The lego run has finished and is written up in §7.5. These steps apply to any rerun.
 
 Check on it:
 ```bash

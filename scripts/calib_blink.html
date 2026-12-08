@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Blinking Checkerboard</title>
+<!--
+  Event-camera calibration target. Open on a tablet/laptop, go fullscreen, and
+  move the screen in front of the static camera during the `calib` take.
+
+  The board INVERTS (black <-> white) at a fixed rate, so every square fires on
+  every flip even when the screen is held still: the polarity of the events in
+  a short window after a flip reproduces the checkerboard. The background stays
+  a constant grey so it never fires.
+
+  Screen at full brightness (PWM flicker at low brightness), auto-lock off.
+  Keys: F fullscreen, Space pause/resume blink, H show/hide this panel.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #808080; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #panel {
+    position: fixed; top: 12px; left: 12px; max-width: 420px;
+    background: rgba(20, 20, 20, 0.92); color: #eee;
+    font: 14px/1.45 system-ui, sans-serif; padding: 14px 16px; border-radius: 8px;
+  }
+  #panel h1 { font-size: 16px; margin: 0 0 8px; }
+  #panel label { display: inline-flex; gap: 6px; align-items: center; margin: 3px 12px 3px 0; }
+  #panel input { width: 64px; font: inherit; }
+  #panel button { font: inherit; padding: 6px 12px; margin: 6px 8px 0 0; }
+  #panel .info { margin-top: 8px; color: #bbb; }
+  #panel b { color: #fff; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>Blinking checkerboard</h1>
+  <div>
+    <label>squares across <input id="cols" type="number" min="3" max="30"></label>
+    <label>squares down <input id="rows" type="number" min="3" max="30"></label>
+    <label>flips / s <input id="rate" type="number" min="0.5" max="20" step="0.5"></label>
+  </div>
+  <button id="fs">Fullscreen (F)</button>
+  <button id="pause">Pause blink (Space)</button>
+  <button id="hide">Hide panel (H)</button>
+  <div class="info" id="info"></div>
+</div>
+<script>
+(() => {
+  const DEFAULTS = { cols: 10, rows: 7, rate: 4 };
+  const load = () => {
+    try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("calibBlink") || "{}") }; }
+    catch { return { ...DEFAULTS }; }
+  };
+  const save = () => { try { localStorage.setItem("calibBlink", JSON.stringify(cfg)); } catch {} };
+
+  const cfg = load();
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const $ = (id) => document.getElementById(id);
+  const panel = $("panel");
+  let inverted = false, paused = false, timer = null, geom = null;
+
+  for (const k of ["cols", "rows", "rate"]) {
+    $(k).value = cfg[k];
+    $(k).addEventListener("change", () => {
+      const v = parseFloat($(k).value);
+      if (Number.isFinite(v) && v > 0) { cfg[k] = k === "rate" ? v : Math.round(v); save(); }
+      $(k).value = cfg[k];
+      layout(); restartTimer();
+    });
+  }
+
+  // Largest whole-device-pixel square that fits with a one-square grey margin,
+  // so edges are crisp (no anti-aliased boundary pixels) and the quiet zone the
+  // corner detector needs is always present.
+  function layout() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.round(window.innerWidth * dpr), H = Math.round(window.innerHeight * dpr);
+    canvas.width = W; canvas.height = H;
+    const sq = Math.max(1, Math.floor(Math.min(W / (cfg.cols + 2), H / (cfg.rows + 2))));
+    const bw = sq * cfg.cols, bh = sq * cfg.rows;
+    geom = { dpr, W, H, sq, x0: Math.floor((W - bw) / 2), y0: Math.floor((H - bh) / 2), bw, bh };
+    draw(); describe();
+  }
+
+  function draw() {
+    const { W, H, sq, x0, y0 } = geom;
+    ctx.fillStyle = "#808080"; ctx.fillRect(0, 0, W, H);
+    for (let r = 0; r < cfg.rows; r++) {
+      for (let c = 0; c < cfg.cols; c++) {
+        // Top-left square black in the normal phase (OpenCV convention).
+        const black = ((r + c) % 2 === 0) !== inverted;
+        ctx.fillStyle = black ? "#000" : "#fff";
+        ctx.fillRect(x0 + c * sq, y0 + r * sq, sq, sq);
+      }
+    }
+  }
+
+  function describe() {
+    const { dpr, sq, bw } = geom;
+    // CSS px are nominally 96/in, but real screens rarely honour that: the
+    // estimate below is only a hint. The ruler measurement is what counts.
+    const estMm = (sq / dpr) * 25.4 / 96;
+    $("info").innerHTML =
+      `Board: <b>${cfg.cols} × ${cfg.rows} squares</b> = <b>${cfg.cols - 1} × ${cfg.rows - 1} inner corners</b><br>` +
+      `Square: <b>${sq} device px</b> (rough guess ≈ ${estMm.toFixed(1)} mm — don't trust it)<br>` +
+      `<b>Measure with a ruler:</b> the full board width (${cfg.cols} squares) and divide by ${cfg.cols}. ` +
+      `Report that mm value along with the inner-corner count.<br>` +
+      `Blink: ${paused ? "<b>paused</b>" : `<b>${cfg.rate} flips/s</b>`}. Brightness to max, auto-lock off.`;
+  }
+
+  function restartTimer() {
+    clearInterval(timer);
+    if (!paused) timer = setInterval(() => { inverted = !inverted; draw(); }, 1000 / cfg.rate);
+    $("pause").textContent = paused ? "Resume blink (Space)" : "Pause blink (Space)";
+    describe();
+  }
+
+  function toggleFs() {
+    const el = document.documentElement;
+    if (!document.fullscreenElement) (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
+    else (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+  }
+  const togglePause = () => { paused = !paused; restartTimer(); };
+  const togglePanel = () => { panel.hidden = !panel.hidden; };
+
+  $("fs").onclick = toggleFs;
+  $("pause").onclick = togglePause;
+  $("hide").onclick = togglePanel;
+  // Tap anywhere on the board (touch devices have no H key) to bring the panel back.
+  canvas.addEventListener("click", () => { panel.hidden = false; });
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT") return;
+    if (e.key === "f" || e.key === "F") toggleFs();
+    else if (e.key === " ") { e.preventDefault(); togglePause(); }
+    else if (e.key === "h" || e.key === "H") togglePanel();
+  });
+
+  // Keep the screen awake during the take where the browser allows it.
+  async function wake() {
+    try { if (navigator.wakeLock) await navigator.wakeLock.request("screen"); } catch {}
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
+  wake();
+
+  window.addEventListener("resize", layout);
+  document.addEventListener("fullscreenchange", layout);
+  layout(); restartTimer();
+})();
+</script>
+</body>
+</html>

@@ -27,3 +27,6 @@ ArenaSDK_*/
 
 # Phase 1 working data (large, regenerable)
 work/
+
+# Rendered preview videos (Record Video), not pipeline input, often >100 MB
+evs_captures/

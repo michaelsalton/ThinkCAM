@@ -93,7 +93,7 @@ whole volume.
 ### 2.4 Launch and run the silence test
 
 ```bash
-cd /home/ubuntu/Documents/Development/Projects/ThinkCam
+cd /home/ubuntu/Documents/Development/ThinkCam
 ./scripts/run_evs.sh
 ```
 

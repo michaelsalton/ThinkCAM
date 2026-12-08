@@ -3,14 +3,20 @@ import os
 import cv2
 
 CAMERA_IP = "169.254.80.199"
-NUM_BUFFERS = 10
+# Stream buffers queued on the host. In RawFrameEncoded mode the camera sends
+# ~12,500 small buffers/s (~0.5-4 KB each; 1000 buffers cost ~60 MB), so 1000 is
+# ~80 ms of headroom for the acquisition loop to absorb a hiccup.
+NUM_BUFFERS = 1000
 IMAGE_TIMEOUT_MS = 2000
-# Rate at which decoded frames are rendered and pushed to the GUI. The camera
-# delivers event buffers far faster than this (~1.7k/s); emitting one Qt signal
-# per buffer floods the GUI thread's queue and makes the display lag further and
-# further behind real time. We consume every buffer (raw recording stays
-# lossless) but accumulate events and only render/emit at this rate.
+# Rate at which preview frames are rendered and pushed to the GUI.
 DISPLAY_FPS = 30.0
+# The preview and live probe decode only the newest PREVIEW_WINDOW_MS of the
+# raw stream per display frame (~10/33 of it at 30 fps). Decoding all of it
+# live costs most of a core and would compete with acquisition for the GIL.
+# So the preview shows a 10 ms slice, and the dashboard's live ev/lit-px and
+# rate readings are computed on that sample -- they read low (~0.3x) and are
+# only good for relative comparison. The full stream is always recorded.
+PREVIEW_WINDOW_MS = 10.0
 ERC_RATE_LIMIT_MEV = 10.0
 
 BIAS_THRESHOLD_POS = 10
@@ -20,29 +26,32 @@ BURST_FILTER_ENABLE = True
 
 DENOISE_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
-# EVS stream output format. "XYTPFrame" delivers the raw asynchronous event
-# stream as 4x float32 (x, y, t, p) per fired pixel — the lossless input the
-# raw recorder taps. ("CDFrame" was the old preview-only rasterized mode.)
-EVS_OUTPUT_FORMAT = "XYTPFrame"
+# EVS stream output format. "RawFrameEncoded" passes the camera's native EVT 3.0
+# byte stream through untouched (~0.065 ms per buffer); it is recorded as-is and
+# decoded afterwards (thinkcam/evt3.py, pipeline/evt3_to_h5.py).
+# "XYTPFrame" -- decoded by the SDK -- was used until 2026-12-08: at ~0.42 ms per
+# buffer it managed ~2,100 of the camera's ~12,500 buffers/s and silently passed
+# on ~1 in 7, so every take recorded with it holds ~15-20% of the events.
+EVS_OUTPUT_FORMAT = "RawFrameEncoded"
+# GigE stream settings that RawFrameEncoded needs to stay lossless (measured
+# headless on 2026-12-08: all 12,500 buffers/s, frame_id steps of exactly 1):
+#   - packet resend, so a packet the host misses is re-requested, not lost;
+#   - a larger SDK event pool (500 + resend stalled the stream);
+#   - packet size auto-negotiated at stream start (9000 with the host MTU at
+#     9000; it falls back on its own if the MTU is ever lower).
+STREAM_PACKET_RESEND = True
+EVS_EVENT_BUFFER_POOL = 2000
+STREAM_AUTO_PACKET_SIZE = True
 
 # Raw event recorder
 RAW_RECORD_DIR = "recordings"
 # Bounded handoff queue between the acquisition QThread and the writer thread,
-# measured in event *batches* (one per camera buffer). If it ever saturates the
-# dropped-events counter rises (it must stay 0 at normal rates). The writer
-# coalesces all queued batches into one HDF5 append, so this mainly needs to be
-# deep enough to absorb a motion burst while the writer catches up; at ~1.7k
-# buffers/s, 4096 is ~2.4s of headroom.
-RAW_QUEUE_MAXSIZE = 4096
-# HDF5 chunk length along the event axis.
+# measured in camera buffers. If it ever saturates the dropped-buffers counter
+# rises (it must stay 0). The writer coalesces everything queued into one file
+# write; at ~12,500 buffers/s, 65536 is ~5 s of headroom (~100 MB at most).
+RAW_QUEUE_MAXSIZE = 65536
+# HDF5 chunk length along the event axis (events.h5 written by evt3_to_h5).
 RAW_HDF5_CHUNK = 1_000_000
-# HDF5 compression for the event datasets. LZF caps the writer at ~8 Mev/s on
-# this machine — below the camera's 10-MEV ErcRateLimit, so a fast scene
-# overflows the queue and drops events. None lifts the write ceiling to
-# ~50 Mev/s (well above any rate the sensor can emit) at the cost of larger
-# files (~13 bytes/event vs ~8.4 compressed). Lossless capture wins; set to
-# "lzf" or "gzip" only for long takes where disk space matters more than rate.
-RAW_HDF5_COMPRESSION = None
 
 # --------------------------------------------------------------------------
 # Capture probe (plans/01_CaptureDashboard.md)

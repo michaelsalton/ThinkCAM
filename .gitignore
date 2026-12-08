@@ -30,3 +30,5 @@ work/
 
 # Rendered preview videos (Record Video), not pipeline input, often >100 MB
 evs_captures/
+recordings/**/events.h5
+recordings/**/*.partial

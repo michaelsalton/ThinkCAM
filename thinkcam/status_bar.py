@@ -76,17 +76,18 @@ class StatsStatusBar(QStatusBar):
         self._frame_label.setText(f"Frame: {stats.get('frame_id', 0)}")
 
     def update_raw_stats(self, stats: dict):
-        dropped = stats.get("raw_dropped_events", 0)
+        # Raw EVT3 bytes: events are only counted once the take is decoded.
+        dropped = stats.get("raw_dropped_buffers", 0)
+        lost = stats.get("raw_lost_buffers", 0)
         text = (
             f"● REC {_fmt_dur(stats.get('raw_elapsed_s', 0))}  "
-            f"{stats.get('raw_events_written', 0):,} ev  "
-            f"{_fmt_rate(stats.get('raw_event_rate', 0))}  "
-            f"{_fmt_bytes(stats.get('raw_file_size', 0))}  "
-            f"drop {dropped}"
+            f"{_fmt_bytes(stats.get('raw_bytes_written', 0))}  "
+            f"{_fmt_bw(stats.get('raw_byte_rate', 0))}  "
+            f"drop {dropped}  lost buf {lost}"
         )
         self._raw_label.setText(text)
-        # Red while clean, brighter alarm color if any event was ever dropped.
-        color = "#ff5555" if dropped else "#ff3333"
+        # Red while clean, brighter alarm color if anything was ever lost.
+        color = "#ff5555" if dropped or lost else "#ff3333"
         self._raw_label.setStyleSheet(
             f"padding: 0 8px; color: {color}; font-weight: bold;"
         )

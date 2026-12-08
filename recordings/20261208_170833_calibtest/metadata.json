@@ -1,0 +1,39 @@
+{
+  "sensor": "Sony IMX636 (LUCID TRT009S-E)",
+  "resolution": [
+    1280,
+    720
+  ],
+  "timestamp_unit": "microseconds",
+  "polarity_encoding": "0_neg_1_pos",
+  "recording_start_utc": "2026-12-08T22:08:33Z",
+  "duration_s": 32.527,
+  "event_count": 14555882,
+  "dropped_events": 0,
+  "stream": {
+    "lost_buffers": 376531,
+    "incomplete_buffers": 0,
+    "get_buffer_timeouts": 0
+  },
+  "lossless": false,
+  "biases": {
+    "threshold_positive": 10,
+    "threshold_negative": 10,
+    "refractory_period": 10,
+    "burst_filter": false
+  },
+  "noise_filter": {
+    "background_activity_filter": null,
+    "duration_us": null
+  },
+  "intrinsics": {
+    "fx": null,
+    "fy": null,
+    "cx": null,
+    "cy": null,
+    "distortion": null,
+    "calibrated": false
+  },
+  "operator_notes": "",
+  "take_label": "calibtest"
+}

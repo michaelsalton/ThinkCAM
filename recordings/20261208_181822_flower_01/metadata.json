@@ -1,0 +1,60 @@
+{
+  "sensor": "Sony IMX636 (LUCID TRT009S-E)",
+  "resolution": [
+    1280,
+    720
+  ],
+  "format": "evt3",
+  "raw_file": "events.evt3",
+  "raw_bytes": 1059564016,
+  "timestamp_unit": "microseconds",
+  "polarity_encoding": "0_neg_1_pos",
+  "recording_start_utc": "2026-12-08T23:18:22Z",
+  "duration_s": 85.258,
+  "event_count": 200357616,
+  "stream": {
+    "buffers_written": 1065710,
+    "dropped_buffers": 0,
+    "lost_buffers": 0,
+    "incomplete_buffers": 0,
+    "get_buffer_timeouts": 0
+  },
+  "lossless": true,
+  "biases": {
+    "threshold_positive": 10,
+    "threshold_negative": 10,
+    "refractory_period": 10,
+    "burst_filter": true
+  },
+  "noise_filter": {
+    "background_activity_filter": null,
+    "duration_us": null
+  },
+  "intrinsics": {
+    "fx": 3365.544389108595,
+    "fy": 3362.337413181737,
+    "cx": 667.9218967320248,
+    "cy": 307.8238723600385,
+    "distortion": [
+      -0.13129227972102178,
+      -0.14983885284845866,
+      -0.002236173423638164,
+      0.0010040388326760124,
+      0.0
+    ],
+    "calibrated": true,
+    "source_take": "20261208_180925_calib",
+    "rms_px": 0.6191914854996485,
+    "views": 39,
+    "square_mm": 21.0
+  },
+  "operator_notes": "",
+  "take_label": "",
+  "decoded": {
+    "event_count": 200357616,
+    "event_span_s": 85.257,
+    "events_out_of_range": 0,
+    "timestamp_backsteps": 0,
+    "decode_s": 68.2
+  }
+}

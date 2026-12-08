@@ -1,5 +1,8 @@
 import ctypes
+import sys
+import threading
 import time
+from collections import deque
 
 import numpy as np
 from PySide6.QtCore import QMutex, QMutexLocker, QThread, Signal
@@ -14,11 +17,19 @@ from thinkcam.constants import (
     CAMERA_IP,
     DISPLAY_FPS,
     ERC_RATE_LIMIT_MEV,
+    EVS_EVENT_BUFFER_POOL,
     EVS_OUTPUT_FORMAT,
     IMAGE_TIMEOUT_MS,
     NUM_BUFFERS,
+    PREVIEW_WINDOW_MS,
+    STREAM_AUTO_PACKET_SIZE,
+    STREAM_PACKET_RESEND,
 )
+from thinkcam.evt3 import Evt3Decoder, to_xytp
 from thinkcam.visualizer import render_events
+
+# ~12.5 camera buffers per millisecond of stream in RawFrameEncoded mode.
+_BUFFERS_PER_MS = 12.5
 
 # The four nodes the Biases group in controls.py drives. Names are the ArenaSDK
 # nodemap's, and the order is the order they are written in.
@@ -56,6 +67,14 @@ class CameraWorker(QThread):
             "BiasRefractoryPeriod": BIAS_REFRACTORY,
             "EventBurstFilterEnable": BURST_FILTER_ENABLE,
         }
+        # Handoff from the acquisition loop to the display thread: the newest
+        # raw buffers, capped to the preview window. The loop only appends
+        # under this lock; decoding and rendering happen on the other side.
+        self._display_lock = threading.Lock()
+        self._display_chunks: deque[bytes] = deque(
+            maxlen=max(1, int(PREVIEW_WINDOW_MS * _BUFFERS_PER_MS)))
+        self._last_frame_id = 0
+        self._display_stop = threading.Event()
 
     def set_biases(self, settings: dict):
         """Queue a bias change from the GUI thread. Applied on the next loop."""
@@ -96,14 +115,16 @@ class CameraWorker(QThread):
         }
 
         nm["AcquisitionMode"].value = "Continuous"
-        tl["StreamBufferHandlingMode"].value = "NewestOnly"
+        # OldestFirst = FIFO: nothing is discarded while free buffers remain.
+        tl["StreamBufferHandlingMode"].value = "OldestFirst"
         nm["EventFormat"].value = "EVT3_0"
         nm["ErcEnable"].value = True
         nm["ErcRateLimit"].value = ERC_RATE_LIMIT_MEV
         tl["StreamEvsOutputFormat"].value = EVS_OUTPUT_FORMAT
-
-        fps = tl["StreamFrameGeneratorFPS"].value
-        tl["StreamFrameGeneratorAccumTime"].value = int(1_000_000 / fps)
+        # See constants.py: without these the raw stream is not lossless.
+        tl["StreamPacketResendEnable"].value = STREAM_PACKET_RESEND
+        tl["StreamEvsEventBufferPoolSize"].value = EVS_EVENT_BUFFER_POOL
+        tl["StreamAutoNegotiatePacketSize"].value = STREAM_AUTO_PACKET_SIZE
 
         return saved
 
@@ -162,21 +183,14 @@ class CameraWorker(QThread):
         return settings, ranges, writable
 
     @staticmethod
-    def _decode_xytp(buffer) -> np.ndarray:
-        """Copy a LUCID_LucidXYTP128f buffer into an (N, 4) float32 array.
+    def _copy_raw(buffer) -> bytes:
+        """Copy a RawFrameEncoded buffer's EVT3 bytes.
 
-        Each fired pixel is 4x float32 (x, y, t, p); only pixels that had an
-        event are present (size_filled, not width*height). The copy is required
-        because the buffer is requeued to the camera immediately after.
+        The copy is required because the buffer is requeued to the camera
+        immediately after. This is the only per-buffer work besides
+        get/requeue: at ~12,500 buffers/s there is no budget for decoding here.
         """
-        bytes_per_event = max(1, buffer.bits_per_pixel // 8)  # 16 for 128f
-        n = buffer.size_filled // bytes_per_event
-        if n == 0:
-            return np.empty((0, 4), dtype=np.float32)
-        raw = (ctypes.c_float * (n * 4)).from_address(
-            ctypes.addressof(buffer.pbytes)
-        )
-        return np.frombuffer(raw, dtype=np.float32).reshape(n, 4).copy()
+        return ctypes.string_at(buffer.pdata, buffer.size_filled)
 
     def _restore_settings(self, device, *saved_dicts):
         nm = device.nodemap
@@ -187,7 +201,58 @@ class CameraWorker(QThread):
                 except Exception:
                     pass
 
+    def _display_loop(self, tl, width: int, height: int):
+        """Decode a sample, render the preview, feed the probe, read stats.
+
+        Runs off the acquisition thread, which only copies bytes. Each display
+        interval it decodes the newest PREVIEW_WINDOW_MS of raw buffers (see
+        constants.py for why only a sample). The decoder keeps time state
+        across samples but forgets row/vector base, since the buffers between
+        samples were never shown to it.
+        """
+        display_interval = 1.0 / DISPLAY_FPS
+        decoder = Evt3Decoder()
+        while not self._display_stop.wait(display_interval):
+            with self._display_lock:
+                chunks = list(self._display_chunks)
+                self._display_chunks.clear()
+                frame_id = self._last_frame_id
+
+            t0 = time.perf_counter()
+            decoder.reset_spatial()
+            x, y, t, p = decoder.decode(b"".join(chunks))
+            batch = to_xytp(x, y, t, p)
+            if self.probe_worker is not None:
+                self.probe_worker.submit(batch)
+            bgr, pos_count, neg_count = render_events(batch, width, height)
+            render_ms = (time.perf_counter() - t0) * 1000.0
+
+            stats = {
+                "frame_id": frame_id,
+                "render_ms": render_ms,
+                "pos_count": pos_count,
+                "neg_count": neg_count,
+                "biases": self.biases(),
+            }
+            for key, node in (("gvsp_fps", "StreamEvsGvspFrameRate"),
+                              ("throughput", "StreamEvsLinkThroughput")):
+                try:
+                    stats[key] = tl[node].value
+                except Exception:
+                    stats[key] = 0
+            # The SDK's StreamEvsEventRate reads 0 in RawFrameEncoded mode; the
+            # decoded sample gives the instantaneous rate directly.
+            span_s = (t[-1] - t[0]) / 1e6 if len(t) > 1 else 0.0
+            stats["event_rate"] = len(t) / span_s if span_s > 0 else 0.0
+
+            self.frame_ready.emit(bgr, stats)
+
     def run(self):
+        # The display thread (decode + render) and the GUI thread hold the GIL
+        # while they work; with the default 5 ms switch interval either could
+        # keep this loop waiting for ~60 camera buffers' worth of time.
+        sys.setswitchinterval(0.0005)
+
         self._running = True
         devices = self._connect_device()
         if not devices:
@@ -218,13 +283,14 @@ class CameraWorker(QThread):
             "Biases are READ-ONLY while streaming — stop the stream to change them")
 
         # The camera delivers buffers far faster than the GUI can paint, so we
-        # consume every buffer but only render/emit one accumulated frame per
-        # display interval. This keeps raw recording lossless while preventing
-        # the Qt signal queue from backing up (which causes ever-growing lag).
-        display_interval = 1.0 / DISPLAY_FPS
-        last_emit = time.perf_counter()
-        accum: list[np.ndarray] = []
+        # consume every buffer here and a separate thread renders one
+        # accumulated frame per display interval (see _display_loop).
+        self._display_stop.clear()
+        display = threading.Thread(
+            target=self._display_loop, args=(tl, width, height), daemon=True)
+        display.start()
         last_frame_id = 0
+        recorder = self.raw_recorder
 
         try:
             while True:
@@ -240,57 +306,41 @@ class CameraWorker(QThread):
                 try:
                     buffer = device.get_buffer(timeout=IMAGE_TIMEOUT_MS)
                 except Exception:
+                    if recorder is not None:
+                        recorder.note_stream_loss(timeouts=1)
                     continue
 
                 if buffer.is_incomplete:
                     device.requeue_buffer(buffer)
+                    if recorder is not None:
+                        recorder.note_stream_loss(incomplete=1)
                     continue
 
-                last_frame_id = buffer.frame_id
-                events = self._decode_xytp(buffer)
+                # In RawFrameEncoded mode frame_id counts up by exactly one per
+                # buffer (verified on hardware), so a skip means buffers never
+                # reached us. Only forward jumps are counted: a backward step is
+                # the id wrapping, and would undercount by at most one.
+                frame_id = buffer.frame_id
+                if last_frame_id and frame_id > last_frame_id + 1 and recorder is not None:
+                    recorder.note_stream_loss(lost=frame_id - last_frame_id - 1)
+                last_frame_id = frame_id
+
+                data = self._copy_raw(buffer)
                 device.requeue_buffer(buffer)
 
                 # Lossless: every buffer is recorded, regardless of display rate.
-                if self.raw_recorder is not None and self.raw_recorder.is_recording:
-                    self.raw_recorder.submit(events)
+                if recorder is not None and recorder.is_recording:
+                    recorder.submit(data)
 
-                # The probe needs EVENTS, not the rendered BGR image _on_frame
-                # receives, and it needs every batch: ev/lit-px is a count per
-                # pixel, so a sampled stream would read a fraction of the truth.
-                if self.probe_worker is not None:
-                    self.probe_worker.submit(events)
-
-                accum.append(events)
-
-                now = time.perf_counter()
-                if now - last_emit < display_interval:
-                    continue
-                last_emit = now
-
-                t0 = time.perf_counter()
-                batch = (
-                    np.concatenate(accum)
-                    if accum
-                    else np.empty((0, 4), dtype=np.float32)
-                )
-                accum.clear()
-                bgr, pos_count, neg_count = render_events(batch, width, height)
-                render_ms = (time.perf_counter() - t0) * 1000.0
-
-                stats = {
-                    "frame_id": last_frame_id,
-                    "event_rate": tl["StreamEvsEventRate"].value,
-                    "gvsp_fps": tl["StreamEvsGvspFrameRate"].value,
-                    "throughput": tl["StreamEvsLinkThroughput"].value,
-                    "render_ms": render_ms,
-                    "pos_count": pos_count,
-                    "neg_count": neg_count,
-                    "biases": self.biases(),
-                }
-
-                self.frame_ready.emit(bgr, stats)
+                # The deque keeps only the newest PREVIEW_WINDOW_MS of buffers;
+                # the display thread decodes them for the preview and probe.
+                with self._display_lock:
+                    self._display_chunks.append(data)
+                    self._last_frame_id = frame_id
 
         finally:
+            self._display_stop.set()
+            display.join(timeout=2.0)
             try:
                 device.stop_stream()
             except Exception:

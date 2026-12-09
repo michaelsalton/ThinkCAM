@@ -59,6 +59,22 @@ def prepare(path, blur):
     return cv2.normalize(g, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
 
 
+def load_mask(masks_dir, path):
+    """Object mask for a frame (pipeline/event_masks.py naming: <frame>.png.png), or None.
+
+    For a static camera the background is static, so any track seeded there agrees
+    with "nothing moved" and pulls every pose towards the identity. Masks keep
+    seeding and survival on the object only.
+    """
+    if not masks_dir:
+        return None
+    m = cv2.imread(os.path.join(masks_dir, os.path.basename(path) + ".png"),
+                   cv2.IMREAD_GRAYSCALE)
+    if m is None:
+        sys.exit(f"Missing mask for {path} in {masks_dir}")
+    return m
+
+
 def track(items, args):
     """[(frame_idx, x, y)] per track id. Reseeds as tracks die."""
     lk = dict(winSize=(args.win, args.win), maxLevel=args.levels,
@@ -71,6 +87,7 @@ def track(items, args):
 
     for k, (path, _t) in enumerate(items):
         cur = prepare(path, args.blur)
+        obj = load_mask(args.masks, path)
 
         if prev is not None and len(active_ids):
             nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, cur, active_pts, None, **lk)
@@ -81,6 +98,10 @@ def track(items, args):
             # The FB check is what separates a track from a coincidence; without
             # it LK reports a confident answer for every point, everywhere.
             keep = (st.ravel() == 1) & (st2.ravel() == 1) & (fb < args.fb) & inside
+            if obj is not None:
+                xi = np.clip(nxt[:, 0, 0].astype(int), 0, cur.shape[1] - 1)
+                yi = np.clip(nxt[:, 0, 1].astype(int), 0, cur.shape[0] - 1)
+                keep &= obj[yi, xi] > 0
             active_ids = [i for i, ok in zip(active_ids, keep) if ok]
             active_pts = nxt[keep].reshape(-1, 1, 2)
             for i, p in zip(active_ids, active_pts):
@@ -89,7 +110,7 @@ def track(items, args):
         if len(active_ids) < args.min_active:
             # Mask a radius around live tracks so reseeding adds coverage
             # instead of duplicating what is already tracked.
-            mask = np.full(cur.shape, 255, np.uint8)
+            mask = obj.copy() if obj is not None else np.full(cur.shape, 255, np.uint8)
             for p in active_pts:
                 cv2.circle(mask, (int(p[0, 0]), int(p[0, 1])), args.min_dist, 0, -1)
             new = cv2.goodFeaturesToTrack(
@@ -207,6 +228,9 @@ def main():
                          "cannot triangulate a 2-view track into anything stable)")
     ap.add_argument("--max-gap", type=int, default=10,
                     help="widest frame gap to emit a pair for (default 10)")
+    ap.add_argument("--masks", default=None,
+                    help="object-mask dir (pipeline/event_masks.py); seed and keep "
+                         "tracks only inside the mask (static-camera takes)")
     ap.add_argument("--run-colmap", action="store_true",
                     help="import into a database and run the mapper")
     ap.add_argument("--camera-model", default="OPENCV")

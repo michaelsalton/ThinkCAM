@@ -778,5 +778,38 @@ pycolmap numpy opencv-python-headless matplotlib scipy`). Also there: `cim.py`
 `20_splat_spin.gif` goes all the way round. Checked at 0/120/180/240°: the ball stays
 closed and plausible, and the stem swings to the correct side. Only the stem's far end
 goes ragged, probably the fingers holding it, which are inside the event masks.
-Fragment 0's virtual cameras loop over the object on several axes (`17_…png`), so
-"144° spread" undersells how much of the surface it saw.
+Fragment 0's virtual cameras loop over the object on several axes (`17_…png`): its
+widest pair of views is 179° apart and it sees ~36 % of the view sphere (§7.13; the
+144° in §7.5 is a different spread measure).
+
+### 7.13 Every fragment trained: view coverage decides 3D quality (2026-12-08)
+
+Same trainer and settings (`splat_posopt.py`, pose correction on, 30k iterations) on
+each large COLMAP model. For 59.9–70.4 s the loop-closure model 2 is used (84 %
+cloud-in-mask, against 78 % for the baseline model).
+
+View coverage is measured from each run's object-frame viewing directions: the widest
+angle between any two views, and the share of a 400-cell Fibonacci sphere that any
+view falls in.
+
+| fragment | frames | held-out PSNR | corr | IoU | widest view pair | sphere seen | novel views |
+|---|---|---|---|---|---|---|---|
+| 3.8–25.5 s (baseline 1) | 518 | 26.3 dB | 0.78 | 0.84 | 180° | 19 % | solid |
+| 25.1–56.3 s (baseline 0) | 909 | 25.4 dB | 0.83 | 0.81 | 179° | 36 % | solid |
+| 56.3–59.9 s (baseline 3) | 168 | **27.2 dB** | 0.93 | 0.83 | 38° | 2.5 % | **broken** |
+| 59.9–70.4 s (loops 2) | 443 | 25.3 dB | 0.88 | 0.87 | 80° | 5 % | **broken** |
+| 69.8–78.9 s (baseline 4) | 305 | 27.1 dB | 0.91 | 0.85 | 180° | 21 % | fair |
+
+(`21_all_fragments.png`)
+
+Reading:
+- **Held-out PSNR does not measure 3D quality.** The narrow fragments score as high
+  as or higher than the good ones, but they turn into streaks and flat cards as soon
+  as the object turns away from the training views. With little viewpoint change,
+  depth is unconstrained and a "billboard" reproduces every training view, and the
+  held-out frames (35 ms from a training frame) can't tell the difference. **Use
+  novel views plus view coverage as the gate**, not held-out PSNR.
+- Below ~80° of spread / ~5 % of the sphere it breaks. At ≥ 180° and ≥ 19 % it holds.
+- For capture: rotate the object over as many axes as possible within each
+  continuous stretch; a long stretch of small wobbles is worth little.
+
